@@ -1,0 +1,13 @@
+FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine@sha256:0294f285d062afacc8b5f6d7febb0cd4ee879320e5585fa15f2f4ebf1feb9ba7 AS build
+WORKDIR /src
+# Build the patched service with the same framework and dependencies as the runtime image.
+RUN apk add --no-cache git \
+    && git init \
+    && git fetch --depth=1 https://github.com/Spottarr/Spottarr.git 7f6823c69b0ec57b8c52d50e40e2813fc6e36210 \
+    && git checkout --detach FETCH_HEAD
+COPY src/Spottarr.Services/Spots/SpotSearchService.cs src/Spottarr.Services/Spots/SpotSearchService.cs
+RUN dotnet publish src/Spottarr.Services/Spottarr.Services.csproj -c Release -p:Version=1.21.0 -o /publish
+
+FROM ghcr.io/spottarr/spottarr@sha256:e7a39df82dc3790cbe2ef75cae5e0f01576493b4207ed09d73733239f5d635ee
+COPY --from=build /publish/Spottarr.Services.dll /app/Spottarr.Services.dll
+COPY --from=build /publish/Spottarr.Services.pdb /app/Spottarr.Services.pdb

@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Spottarr.Configuration.Options;
 using Spottarr.Data;
@@ -22,10 +23,14 @@ internal sealed class SpotSearchService : ISpotSearchService
     {
         ArgumentNullException.ThrowIfNull(filter);
 
+        var searchText = filter.Query?.Trim();
+        var exactPhrase = searchText is ['"', .., '"'] ? searchText[1..^1] : null;
+
         // If year / episode / season is not explicitly set, try to extract it from the query.
+        // A quoted phrase is literal, so only explicit metadata filters apply to it.
         // Derive effective sets locally instead of mutating the caller's filter.
         var (parsedYears, parsedSeasons, parsedEpisodes) = YearEpisodeSeasonParser.Parse(
-            filter.Query ?? string.Empty,
+            exactPhrase is null ? filter.Query ?? string.Empty : string.Empty,
             string.Empty
         );
         var years = filter.Years.Count > 0 ? filter.Years : parsedYears;
@@ -69,15 +74,55 @@ internal sealed class SpotSearchService : ISpotSearchService
         if (!string.IsNullOrEmpty(filter.ImdbId))
             query = query.Where(s => s.ImdbId == filter.ImdbId);
 
-        var (spots, totalCount) = !string.IsNullOrEmpty(filter.Query)
-            ? await ExecuteFullTextSearch(query, filter, cancellationToken)
-            : await ExecuteSearch(query, filter, cancellationToken);
+        var (spots, totalCount) = exactPhrase switch
+        {
+            null when !string.IsNullOrEmpty(filter.Query) => await ExecuteFullTextSearch(
+                query,
+                filter,
+                cancellationToken
+            ),
+            null => await ExecuteSearch(query, filter, cancellationToken),
+            _ when string.IsNullOrWhiteSpace(exactPhrase) => ((IList<Spot>)[], 0),
+            _ => await ExecuteSearch(
+                MatchExactTitlePhrase(query, exactPhrase),
+                filter,
+                cancellationToken
+            ),
+        };
 
         return new SpotSearchResponse { Spots = spots, TotalCount = totalCount };
     }
 
     public Task<int> Count(CancellationToken cancellationToken) =>
         _dbContext.Spots.CountAsync(cancellationToken);
+
+    private IQueryable<Spot> MatchExactTitlePhrase(IQueryable<Spot> query, string phrase)
+    {
+        // SQLite FTS narrows the candidates to adjacent terms. Its tokenizer ignores spaces
+        // and punctuation, so the literal title check still has to run before pagination.
+        // A release title is extracted from the indexed title or description.
+        if (_dbContext.Provider == DatabaseProvider.Sqlite && Regex.IsMatch(phrase, @"[\p{L}\p{N}]"))
+        {
+            var keywords = $"\"{phrase.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
+            query = query.Join(
+                _dbContext.FtsSpots.Where(fts => fts.Match == keywords),
+                spot => spot.Id,
+                fts => fts.SpotId,
+                (spot, _) => spot
+            );
+        }
+
+        // Constrain word characters at the edges so that "1 2 3" cannot match "11 2 33".
+        // Escape every regex metacharacter so the query controls the literal phrase only.
+        var start = Regex.IsMatch(phrase, @"^\w") ? @"(?<!\w)" : string.Empty;
+        var end = Regex.IsMatch(phrase, @"\w\z") ? @"(?!\w)" : string.Empty;
+        var pattern = $"(?i){start}{Regex.Escape(phrase)}{end}";
+
+        return query.Where(s =>
+            Regex.IsMatch(s.Title, pattern)
+            || (s.ReleaseTitle != null && Regex.IsMatch(s.ReleaseTitle, pattern))
+        );
+    }
 
     private static async Task<(IList<Spot>, int)> ExecuteSearch(
         IQueryable<Spot> query,
